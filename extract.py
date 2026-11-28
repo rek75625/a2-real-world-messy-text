@@ -1,4 +1,5 @@
 import sys
+import time
 from pathlib import Path
 from google import genai
 from schema import Extracted
@@ -6,28 +7,23 @@ from google.genai import types
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
-# Load GEMINI_API_KEY from .env
 load_dotenv()
 
 def main():
-    # 1. Check command-line argument
     if len(sys.argv) < 2:
         print("Usage: uv run extract.py \"<messy text>\"", file=sys.stderr)
         sys.exit(1)
 
     messy_text = sys.argv[1]
 
-    # 2. Load prompt from file
     prompt_path = Path("prompts/extract.txt")
     if not prompt_path.exists():
         print("Error: prompts/extract.txt not found.", file=sys.stderr)
         sys.exit(1)
     system_prompt = prompt_path.read_text(encoding="utf-8")
 
-    # 3. Initialize Gemini client
     client = genai.Client()
     
-    # Build conversation history so we can append errors on retry
     messages = [
         types.Content(
             role="user",
@@ -35,14 +31,19 @@ def main():
         )
     ]
 
-    max_attempts = 3
+    # Try primary model first, then fall back to less congested models on 503
+    models_to_try = [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+    ]
 
-    for attempt in range(1, max_attempts + 1):
+    for attempt, model_name in enumerate(models_to_try, start=1):
         try:
-            print(f"Attempt {attempt} of {max_attempts}...", file=sys.stderr)
+            print(f"Attempt {attempt} using {model_name}...", file=sys.stderr)
             
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=model_name,
                 contents=messages,
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
@@ -53,18 +54,12 @@ def main():
             )
 
             raw_json = response.text
-            
-            # 4. Validate against Pydantic schema
             validated_data = Extracted.model_validate_json(raw_json)
-
-            # 5. Print ONLY clean JSON to stdout and exit
             print(validated_data.model_dump_json(indent=2))
             sys.exit(0)
 
         except ValidationError as e:
-            print(f"Validation failed on attempt {attempt}: {e}", file=sys.stderr)
-            
-            # Append the model's invalid reply and the exact Pydantic error for the next attempt
+            print(f"Validation failed on {model_name}: {e}", file=sys.stderr)
             messages.append(
                 types.Content(role="model", parts=[types.Part.from_text(text=raw_json or "")])
             )
@@ -77,9 +72,11 @@ def main():
                 )
             )
         except Exception as e:
-            print(f"API or runtime error on attempt {attempt}: {e}", file=sys.stderr)
+            print(f"API error on {model_name}: {e}", file=sys.stderr)
+            if attempt < len(models_to_try):
+                time.sleep(2)  # Brief pause before switching models
 
-    print("Failed to extract valid JSON after 3 attempts.", file=sys.stderr)
+    print("Failed to extract valid JSON across all fallback models.", file=sys.stderr)
     sys.exit(1)
 
 if __name__ == "__main__":
